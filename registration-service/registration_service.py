@@ -20,6 +20,7 @@ from typing import Final
 
 from nameko.events import EventDispatcher
 from nameko.extensions import DependencyProvider
+from nameko.rpc import rpc
 from nameko.timer import timer
 
 SERVICE_NAME: Final[str] = os.environ.get("SERVICE_NAME", "registration-service")
@@ -29,6 +30,7 @@ HEALTH_PORT: Final[int] = int(os.environ.get("HEALTH_PORT", "8080"))
 
 OUTBOX_INTERVAL_SECONDS: Final[float] = 2.0
 BROKER_CONNECT_TIMEOUT_SECONDS: Final[float] = 60.0
+SERVICE_START_TIME: Final[float] = time.monotonic()
 
 EVENT_TOPIC: Final[str] = "registration-service.user_registered"
 
@@ -164,3 +166,13 @@ class RegistrationService:
             email=email,
         )
         return payload
+
+    @rpc
+    def health_check(self) -> dict[str, object]:
+        """Report liveness for RPC-based health probes."""
+        return {
+            "service_name": SERVICE_NAME,
+            "status": "ok",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "uptime_seconds": round(time.monotonic() - SERVICE_START_TIME, 3),
+        }
