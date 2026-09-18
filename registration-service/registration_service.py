@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Final
 
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
 from nameko.events import EventDispatcher
 from nameko.extensions import DependencyProvider
 from nameko.timer import timer
@@ -26,11 +28,14 @@ SERVICE_NAME: Final[str] = os.environ.get("SERVICE_NAME", "registration-service"
 RABBITMQ_HOST: Final[str] = os.environ.get("RABBITMQ_HOST", "localhost")
 RABBITMQ_PORT: Final[int] = int(os.environ.get("RABBITMQ_PORT", "5672"))
 HEALTH_PORT: Final[int] = int(os.environ.get("HEALTH_PORT", "8080"))
+KAFKA_BOOTSTRAP_SERVERS: Final[str] = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 
 OUTBOX_INTERVAL_SECONDS: Final[float] = 2.0
 BROKER_CONNECT_TIMEOUT_SECONDS: Final[float] = 60.0
 
 EVENT_TOPIC: Final[str] = "registration-service.user_registered"
+ANALYTICS_TOPIC: Final[str] = "shopflow.analytics.user_registered"
+AUDIT_TOPIC: Final[str] = "shopflow.audit.account_activated"
 
 
 def log(service: str, event: str, **fields: object) -> None:
@@ -117,6 +122,38 @@ PENDING_ACTIVATIONS: Final[deque[dict[str, str]]] = deque(
 _outbox_lock = threading.Lock()
 
 
+class LazyKafkaProducer:
+    """A Kafka producer for one topic that connects on first use.
+
+    Connection is deferred so a Kafka outage never blocks service startup
+    the way `wait_for_broker` does for RabbitMQ; publish failures are logged
+    and swallowed instead of taking the worker down.
+    """
+
+    def __init__(self, topic: str) -> None:
+        self._topic = topic
+        self._producer: KafkaProducer | None = None
+
+    def _client(self) -> KafkaProducer:
+        if self._producer is None:
+            self._producer = KafkaProducer(
+                bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                key_serializer=lambda key: key.encode("utf-8"),
+                value_serializer=lambda value: json.dumps(value).encode("utf-8"),
+            )
+        return self._producer
+
+    def publish(self, key: str, value: dict[str, str]) -> None:
+        try:
+            self._client().send(self._topic, key=key, value=value)
+        except KafkaError as exc:
+            log(SERVICE_NAME, "kafka_publish_failed", topic=self._topic, error=str(exc))
+
+
+analytics_producer = LazyKafkaProducer(ANALYTICS_TOPIC)
+audit_producer = LazyKafkaProducer(AUDIT_TOPIC)
+
+
 class LifecycleLogger(DependencyProvider):
     """Emits container lifecycle records onto the structured log stream."""
 
@@ -163,4 +200,10 @@ class RegistrationService:
             user_id=user_id,
             email=email,
         )
+
+        analytics_producer.publish(user_id, {"user_id": user_id, "event": "user_registered"})
+        audit_producer.publish(
+            user_id, {"user_id": user_id, "email": email, "action": "account_activated"}
+        )
+
         return payload
